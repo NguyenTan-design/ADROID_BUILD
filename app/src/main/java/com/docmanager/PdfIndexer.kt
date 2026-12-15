@@ -36,6 +36,7 @@ object PdfIndexer {
             val (id, path) = stack.removeLast()
             for (ch in Saf.children(ctx, tree, id)) {
                 if (Saf.isDir(ch.mime)) {
+                    if (ch.name == TRASH_DIR) continue
                     stack.addLast(ch.docId to "$path${ch.name}/")
                 } else if (ch.name.endsWith(".pdf", ignoreCase = true) || ch.mime == "application/pdf") {
                     out.add(Found(ch.docId, Saf.docUri(tree, ch.docId).toString(), ch.name, "$path${ch.name}", ch.size, ch.modified))

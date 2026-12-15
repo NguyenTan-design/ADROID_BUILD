@@ -28,6 +28,21 @@
             android:exported="false"
             android:label="PDF"
             android:windowSoftInputMode="adjustResize" />
+        <!-- "Chia sẻ" file từ ứng dụng khác -> lưu vào DocManager (thay cho menu chuột phải Explorer của PC) -->
+        <activity
+            android:name=".SaveDocumentActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:label="Save to DocManager"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+        </activity>
         <service
             android:name=".QuickNoteOverlayService"
             android:exported="false"

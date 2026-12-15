@@ -68,7 +68,7 @@ fun Context.openPdfInApp(uri: String, name: String = "", page: Int = 1) {
     )
 }
 
-/** Lưu ảnh PNG vào thư mục đã chọn và thêm 1 bản ghi Quick Note (Document No tự đặt, ngày MM/dd/yyyy, Category IMAGE NOTE). */
+/** Lưu ảnh PNG vào thư mục đã chọn và thêm 1 bản ghi Quick Note (Document No tự đặt, ngày dd/MM/yyyy, Category IMAGE NOTE). */
 suspend fun saveQuickNoteImage(
     ctx: Context, db: Db, dirStr: String, bmp: Bitmap, title: String, type: String
 ): QuickNote = withContext(Dispatchers.IO) {
@@ -83,8 +83,38 @@ suspend fun saveQuickNoteImage(
     ) ?: throw IllegalStateException("không tạo được file ảnh trong thư mục đã chọn")
     ctx.contentResolver.openOutputStream(out)!!.use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
     val note = QuickNote(
-        0, docNo, SimpleDateFormat("MM/dd/yyyy", Locale.US).format(now), out.toString(), title, "IMAGE NOTE", type
+        0, docNo, today(now), out.toString(), title, IMAGE_NOTE, type
     )
     db.insertQuickNote(note)
     note
+}
+
+private fun today(now: Date = Date()) = SimpleDateFormat("dd/MM/yyyy", Locale.US).format(now)
+
+/**
+ * "Lưu tài liệu" (giống PC): sao chép file vào thư mục đã chọn, Document No = tên file,
+ * Category = SPECIAL DOC, LINK = bản sao vừa lưu.
+ */
+suspend fun saveDocumentFile(
+    ctx: Context, db: Db, dirStr: String, src: Uri, srcName: String, title: String, type: String
+): QuickNote = withContext(Dispatchers.IO) {
+    val cr = ctx.contentResolver
+    val dir = Uri.parse(dirStr)
+    val root = Saf.rootDocId(dir)
+    val taken = Saf.children(ctx, dir, root).map { it.name.lowercase() }.toSet()
+    val safe = srcName.replace('/', '_').trim().ifEmpty { "document" }
+    val wanted = uniqueDocName(safe) { it.lowercase() in taken || db.quickNoteExists(it) }
+    // octet-stream: hệ thống giữ nguyên tên file, không tự thêm đuôi
+    val out = DocumentsContract.createDocument(cr, Saf.docUri(dir, root), "application/octet-stream", wanted)
+        ?: throw IllegalStateException("không tạo được file trong thư mục đã chọn")
+    try {
+        cr.openInputStream(src)!!.use { i -> cr.openOutputStream(out)!!.use { o -> i.copyTo(o) } }
+        val docNo = uniqueDocName(Saf.displayName(ctx, out) ?: wanted) { db.quickNoteExists(it) }
+        val note = QuickNote(0, docNo, today(), out.toString(), title.ifEmpty { docNo }, SPECIAL_DOC, type)
+        db.insertQuickNote(note)
+        note
+    } catch (e: Throwable) {
+        try { DocumentsContract.deleteDocument(cr, out) } catch (_: Exception) {}   // không để file mồ côi
+        throw e
+    }
 }

@@ -118,8 +118,11 @@ class TableData(
     val commentIdx: Map<Int, Int>,         // số comment (1..4) -> cột
     val titleIdx: Int,
     val origLinks: List<String>,           // giá trị cột LINK gốc trong Excel (nếu còn) - dùng làm gợi ý tên file
-    val quickCount: Int = 0                // số dòng Quick Note nằm ở cuối bảng
+    val quickCount: Int = 0,               // số dòng Quick Note nằm ở cuối bảng
+    val rowKeys: List<String> = emptyList()   // khóa dấu vân tay của từng dòng ("" với dòng Quick Note)
 ) {
+    /** Cache mặt nạ lọc, gắn với chính bảng này (bảng mới = cache mới). */
+    val maskCache = java.util.concurrent.ConcurrentHashMap<Pair<Int, List<String>>, BooleanArray>()
     val commentByCol: Map<Int, Int> = commentIdx.entries.associate { it.value to it.key }
     private val normCache = HashMap<Int, Array<String>>()
 
@@ -129,8 +132,7 @@ class TableData(
     @Synchronized
     fun dateKeys(col: Int): LongArray =
         dateCache.getOrPut(col) {
-            val qStart = rows.size - quickCount                      // dòng Quick Note ghi ngày dạng MM/dd/yyyy
-            LongArray(rows.size) { parseDateKey(rows[it][col], it >= qStart) ?: Long.MIN_VALUE }
+            LongArray(rows.size) { parseDateKey(rows[it][col]) ?: Long.MIN_VALUE }
         }
 
     @Synchronized
@@ -174,7 +176,61 @@ class TableData(
             c[linkIdx] = index.match(doc, hints, title).joinToString("\n") { it.uri }
             c
         }
-        return TableData(columns, newRows, docIdx, linkIdx, noteIdx, commentIdx, titleIdx, origLinks, quickCount)
+        return TableData(columns, newRows, docIdx, linkIdx, noteIdx, commentIdx, titleIdx, origLinks, quickCount, rowKeys)
+    }
+
+    /** Bỏ hẳn các dòng ở vị trí đã cho (như xóa dòng trong bảng tính). */
+    fun withoutRows(positions: Set<Int>): TableData {
+        if (positions.isEmpty()) return this
+        val baseSize = rows.size - quickCount
+        val keep = rows.indices.filter { it !in positions }
+        val keptBase = keep.filter { it < baseSize }
+        return TableData(
+            columns, keep.map { rows[it] }, docIdx, linkIdx, noteIdx, commentIdx, titleIdx,
+            keptBase.map { origLinks.getOrElse(it) { "" } }, keep.size - keptBase.size,
+            keep.map { rowKeys.getOrElse(it) { "" } }
+        )
+    }
+
+    /**
+     * Ghép file import mới vào bảng đang có (giống PC): dòng cũ giữ nguyên, chỉ thêm dòng có
+     * Document No chưa có. Cột mới của file sau được nối vào cuối.
+     */
+    fun appendNewFrom(incoming: TableData): TableData {
+        val oldDoc = docIdx ?: return incoming
+        val newDoc = incoming.docIdx ?: return incoming
+        val baseSize = rows.size - quickCount
+        val names = columns.toMutableList()
+        val target = IntArray(incoming.columns.size) { c ->
+            val i = names.indexOfFirst { norm(it) == norm(incoming.columns[c]) }
+            if (i >= 0) i else { names.add(incoming.columns[c]); names.size - 1 }
+        }
+        val docs = HashSet<String>()
+        for (i in 0 until baseSize) docs.add(collapse(rows[i][oldDoc]).lowercase())
+        val outRows = ArrayList<Array<String>>()
+        val outLinks = ArrayList<String>()
+        val outKeys = ArrayList<String>()
+        for (i in 0 until baseSize) {
+            outRows.add(Array(names.size) { rows[i].getOrElse(it) { "" } })
+            outLinks.add(origLinks.getOrElse(i) { "" })
+            outKeys.add(rowKeys.getOrElse(i) { "" })
+        }
+        for (i in 0 until incoming.rows.size - incoming.quickCount) {
+            val doc = collapse(incoming.rows[i][newDoc]).lowercase()
+            if (doc.isEmpty() || !docs.add(doc)) continue
+            val r = Array(names.size) { "" }
+            incoming.rows[i].forEachIndexed { c, v -> r[target[c]] = v }
+            outRows.add(r)
+            outLinks.add(incoming.origLinks.getOrElse(i) { "" })
+            outKeys.add(incoming.rowKeys.getOrElse(i) { "" })
+        }
+        val comments = HashMap<Int, Int>(commentIdx)
+        incoming.commentIdx.forEach { (k, c) -> comments.putIfAbsent(k, target[c]) }
+        return TableData(
+            names, outRows, oldDoc, linkIdx, noteIdx ?: incoming.noteIdx?.let { target[it] }, comments,
+            if (titleIdx >= 0) titleIdx else if (incoming.titleIdx >= 0) target[incoming.titleIdx] else -1,
+            outLinks, 0, outKeys
+        )
     }
 
     /** Thay các dòng Quick Note ở cuối bảng bằng danh sách mới. */
@@ -197,7 +253,8 @@ class TableData(
         }
         return TableData(
             columns, base + extra, docIdx, linkIdx, noteIdx, commentIdx, titleIdx,
-            origLinks.take(base.size), list.size
+            origLinks.take(base.size), list.size,
+            rowKeys.take(base.size) + list.map { "" }
         )
     }
 
@@ -221,10 +278,27 @@ object TableBuilder {
         val keep = HashSet<String>().apply {
             add(norm(s.noteFlagColumn)); add(norm(s.linkColumn)); add(norm(s.documentColumn))
             s.commentColumns.forEach { add(norm(it)) }
+            add(norm(s.titleColumn)); add(norm(s.categoryColumn))
+            add(norm(s.typeColumn)); add(norm(s.releaseDateColumn))
         }
         val keepCols = names.indices.filter { c -> rows0.any { it[c].isNotEmpty() } || norm(names[c]) in keep }
         names = keepCols.map { names[it] }
         var rows: List<Array<String>> = rows0.map { r -> Array(keepCols.size) { r[keepCols[it]] } }
+
+        // Cột cần cho Quick Note / SPECIAL DOC: thiếu thì tạo cột trống
+        for (name in listOf(s.titleColumn, s.categoryColumn, s.typeColumn, s.releaseDateColumn)) {
+            if (names.none { norm(it) == norm(name) }) {
+                names = names + name
+                rows = rows.map { it + "" }
+            }
+        }
+        // Cột Release date luôn ở dạng DD/MM/YYYY
+        val iDate = names.indexOfFirst { norm(it) == norm(s.releaseDateColumn) }
+        if (iDate >= 0) {
+            val monthFirst = s.dateFormat.startsWith("%m")
+            val memo = HashMap<String, String>()
+            rows.forEach { r -> r[iDate] = memo.getOrPut(r[iDate]) { formatReleaseDate(r[iDate], monthFirst) } }
+        }
 
         // Cột LINK: Excel không còn cột này -> thêm vào cuối; nếu vẫn còn thì ghi đè giá trị PC
         val linkNorm = norm(s.linkColumn)
@@ -260,7 +334,9 @@ object TableBuilder {
             lookup[norm(s.noteFlagColumn)],
             comments,
             lookup[norm(s.titleColumn)] ?: -1,
-            origLinks
+            origLinks,
+            0,
+            buildRowKeys(names, rows, linkIdx, origLinks)
         )
     }
 }
@@ -273,7 +349,10 @@ sealed class UiDialog {
     data class CommentMenu(val doc: String, val key: Int) : UiDialog()
     data class RowPopup(val positions: List<Int>) : UiDialog()
     data class OverlayHelp(val uri: String, val name: String) : UiDialog()
-    data class ConfirmDelete(val positions: List<Int>) : UiDialog()
+    class ConfirmDelete(
+        val table: TableData, val positions: List<Int>, val files: List<Pair<String, String>>   // (tên, uri)
+    ) : UiDialog()
+    data class TypeMissing(val message: String) : UiDialog()
     class TextInput(
         val title: String, val label: String, val initial: String,
         val onOk: (String) -> Unit, val onCancel: () -> Unit = {}

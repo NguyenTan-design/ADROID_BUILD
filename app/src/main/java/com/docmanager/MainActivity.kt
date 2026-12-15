@@ -214,6 +214,7 @@ fun TopButtons(vm: MainViewModel) {
                     MenuBtn(
                         if (n > 0) "📤 Xuất file ($n)" else "📤 Xuất file", Color(0xFFFB8C00), enabled = n > 0
                     ) { funcMenu = false; vm.exportSelected() }
+                    MenuBtn("📁 Lưu tài liệu", Color(0xFF5D4037)) { funcMenu = false; vm.saveDocument() }
                     MenuBtn("✖ Bỏ chọn", Color(0xFFE0E0E0), Color.Black, enabled = n > 0) { funcMenu = false; vm.clearSelection() }
                     MenuBtn(
                         if (n > 0) "🗑 Xóa dòng ($n)" else "🗑 Xóa dòng", Color(0xFFC62828), enabled = loaded
@@ -221,6 +222,15 @@ fun TopButtons(vm: MainViewModel) {
                 }
             }
         }
+        AppButton(
+            "📅 RELEASE DATE", if (vm.releaseSorted) Color(0xFFEF6C00) else Color(0xFFE0E0E0),
+            if (vm.releaseSorted) Color.White else Color.Black, enabled = loaded
+        ) { vm.toggleReleaseSort() }
+        AppButton(
+            "📝 Quick Note",
+            if (QuickNoteOverlayService.running) Color(0xFF00796B) else Color(0xFFE0E0E0),
+            if (QuickNoteOverlayService.running) Color.White else Color.Black
+        ) { vm.toggleFloating() }
         AppButton("🔎 Tìm nâng cao", Color(0xFF00897B)) {
             context.startActivity(Intent(context, AdvancedSearchActivity::class.java))
         }
@@ -394,7 +404,7 @@ fun DocTable(vm: MainViewModel, modifier: Modifier) {
     if (t == null) {
         Box(modifier, contentAlignment = Alignment.Center) {
             Text(
-                "Chưa có dữ liệu.\n1) Bấm 📁 Quét thư mục để lấy link file trên điện thoại.\n2) Bấm 📂 Load File để chọn file Excel.",
+                "Chưa có dữ liệu.\n1) Data ▾ > 📁 Quét thư mục để lấy link file trên điện thoại.\n2) Data ▾ > 📂 Load File để chọn file $IMPORT_FILE_NAME.",
                 color = Color.Gray, fontSize = 14.sp
             )
         }
@@ -557,7 +567,7 @@ fun CellContent(vm: MainViewModel, t: TableData, c: Int, row: Array<String>, doc
             val shown = if (c == t.linkIdx) {
                 if (raw.isEmpty()) "" else {
                     val parts = raw.split('\n')
-                    "📎 " + (vm.fileIndex.nameByUri[parts[0]] ?: "file") +
+                    "📎 " + vm.shortName(parts[0]) +
                         (if (parts.size > 1) " (+${parts.size - 1})" else "")
                 }
             } else raw
@@ -711,24 +721,51 @@ fun DialogHost(vm: MainViewModel) {
         is UiDialog.RowPopup -> RowPopupDialog(vm, d)
         is UiDialog.ConfirmDelete -> AlertDialog(
             onDismissRequest = { vm.dialog = null },
-            title = { Text("Xóa ${d.positions.size} dòng?") },
+            title = { Text("Xóa hẳn ${d.positions.size} dòng?") },
             text = {
                 Column(Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState())) {
                     Text(
-                        "• Dòng lấy từ Excel: chỉ bị xóa khỏi app (file Excel gốc không bị sửa) và không hiện lại khi Refresh.\n" +
-                            "• Dòng Quick Note: bị xóa hẳn khỏi app (ảnh trong thư mục lưu vẫn giữ nguyên).",
+                        "• Dòng bị loại khỏi app và không hiện lại khi Refresh. File Excel gốc KHÔNG bị sửa.\n" +
+                            "• Dòng Quick Note / SPECIAL DOC bị xóa khỏi app.",
                         fontSize = 13.sp
                     )
+                    if (d.files.isNotEmpty()) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            "Có ${d.files.size} file ở cột LINK không còn dòng khác dùng. Nếu chọn xóa kèm file, chúng được " +
+                                "chuyển vào thư mục $TRASH_DIR. Hãy kiểm tra tên trước khi xóa (LINK được ghép tự động theo tên):",
+                            fontSize = 13.sp
+                        )
+                        Text(
+                            d.files.take(30).joinToString("\n") { "• " + it.first } +
+                                (if (d.files.size > 30) "\n… (+${d.files.size - 30} file)" else ""),
+                            fontSize = 12.sp, color = Color(0xFF555555)
+                        )
+                        TextButton({ vm.dialog = null; vm.deleteRows(d, withFiles = true) }) {
+                            Text("🗑 Xóa dòng + file", color = Color(0xFFC62828))
+                        }
+                    }
                     if (vm.deletedDocs.isNotEmpty()) {
                         Spacer(Modifier.height(10.dp))
                         TextButton({ vm.dialog = null; vm.restoreDeleted() }) {
-                            Text("↩ Khôi phục ${vm.deletedDocs.size} dòng đã xóa trước đó")
+                            Text("↩ Khôi phục ${vm.deletedDocs.size} dòng đã xóa ở bản cũ")
                         }
                     }
                 }
             },
-            confirmButton = { TextButton({ vm.dialog = null; vm.deleteRows(d.positions) }) { Text("Xóa", color = Color(0xFFC62828)) } },
+            confirmButton = {
+                TextButton({ vm.dialog = null; vm.deleteRows(d, withFiles = false) }) {
+                    Text(if (d.files.isEmpty()) "Xóa dòng" else "Chỉ xóa dòng (giữ file)", color = Color(0xFFC62828))
+                }
+            },
             dismissButton = { TextButton({ vm.dialog = null }) { Text("Hủy") } }
+        )
+        is UiDialog.TypeMissing -> AlertDialog(
+            onDismissRequest = { vm.dialog = null },
+            title = { Text("Thiếu file TYPE.config") },
+            text = { Text(d.message) },
+            confirmButton = { TextButton({ vm.dialog = null; vm.createTypeSample() }) { Text("📝 Tạo file mẫu") } },
+            dismissButton = { TextButton({ vm.dialog = null }) { Text("Đóng") } }
         )
         is UiDialog.OverlayHelp -> AlertDialog(
             onDismissRequest = { vm.dialog = null },
@@ -743,7 +780,9 @@ fun DialogHost(vm: MainViewModel) {
             confirmButton = { TextButton({ vm.dialog = null; vm.openOverlaySettings() }) { Text("Cấp quyền") } },
             dismissButton = {
                 Row {
-                    TextButton({ vm.dialog = null; vm.openPdfPlain(d.uri) }) { Text("Mở không có nút nổi") }
+                    if (d.uri.isNotEmpty()) {
+                        TextButton({ vm.dialog = null; vm.openPdfPlain(d.uri) }) { Text("Mở không có nút nổi") }
+                    }
                     TextButton({ vm.dialog = null }) { Text("Hủy") }
                 }
             }
@@ -857,7 +896,8 @@ fun RowPopupDialog(vm: MainViewModel, d: UiDialog.RowPopup) {
         val doc = t.doc(pos)
         val title = if (t.titleIdx >= 0) t.rows[pos][t.titleIdx] else ""
         val link = t.rows[pos][t.linkIdx]
-        val names = link.split('\n').filter { it.isNotBlank() }.map { vm.fileIndex.nameByUri[it] ?: "file" }
+        val files = link.split('\n').filter { it.isNotBlank() }
+        val names = files.map { vm.shortName(it) }
         val isHidden = doc in vm.hiddenDocs
         AlertDialog(
             onDismissRequest = { vm.dialog = null },
@@ -871,6 +911,9 @@ fun RowPopupDialog(vm: MainViewModel, d: UiDialog.RowPopup) {
                         else "📎 " + names.joinToString("\n📎 "),
                         fontSize = 12.sp, color = Color(0xFF555555)
                     )
+                    files.firstOrNull { it.startsWith("content://") }?.let { f ->
+                        TextButton({ vm.dialog = null; vm.saveDocument(f) }) { Text("📁 Lưu tài liệu vào DocManager…") }
+                    }
                     if (isHidden) {
                         Spacer(Modifier.height(6.dp))
                         Text("Dòng này đang được Hide.", fontSize = 12.sp, color = Color(0xFF8D6E63))

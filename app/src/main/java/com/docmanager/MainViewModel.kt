@@ -15,6 +15,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -27,7 +28,6 @@ import org.json.JSONTokener
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
 
 private const val MIN_W = 40
 const val PAGE_SIZE = 50
@@ -95,8 +95,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private var debounceJob: Job? = null
     private var filterJob: Job? = null
     private var workJob: Job? = null
+    private var loadJob: Job? = null
     @Volatile private var cancelFlag = false
-    private val maskCache = ConcurrentHashMap<Pair<Int, List<String>>, BooleanArray>()
 
     val pageCount: Int get() = maxOf(1, (order.size + PAGE_SIZE - 1) / PAGE_SIZE)
 
@@ -205,14 +205,41 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val r = withContext(Dispatchers.IO) { TypeConfig.load(ctx) }
         if (!r.found || r.values.isEmpty()) {
             if (dialog == null) {
-                dialog = UiDialog.Message(
-                    "Thiếu file TYPE.config",
+                dialog = UiDialog.TypeMissing(
                     r.message + "\n\nQuick Note cần file TYPE.config (liệt kê các giá trị cột TYPE, mỗi dòng 1 giá trị) " +
                         "đặt trong thư mục config. Sau khi đặt file, bấm ⚙ Reload Config để đọc lại."
                 )
             }
         } else if (announceOk) {
             toast("Đã đọc TYPE.config: ${r.values.size} giá trị TYPE.")
+        }
+    }
+
+    /** Tạo TYPE.config mẫu từ các nút TYPE hiện có (không ghi đè file đã có). */
+    fun createTypeSample() {
+        val tree = configUri
+        if (tree == null) { pickConfigFolder(); return }
+        val labels = config.typeButtons.map { it.first }
+        viewModelScope.launch {
+            val error = withContext(Dispatchers.IO) {
+                try {
+                    val root = Saf.rootDocId(tree)
+                    if (Saf.children(ctx, tree, root).any { it.name.lowercase().startsWith("type.config") })
+                        return@withContext "Đã có file TYPE.config trong thư mục config, hãy sửa file đó."
+                    val out = DocumentsContract.createDocument(
+                        ctx.contentResolver, Saf.docUri(tree, root), "application/octet-stream", "TYPE.config"
+                    ) ?: return@withContext "Không tạo được file."
+                    ctx.contentResolver.openOutputStream(out)!!.use {
+                        it.write(("# Danh sách giá trị cột TYPE (mỗi dòng 1 giá trị)\n" + labels.joinToString("\n") + "\n").toByteArray())
+                    }
+                    null
+                } catch (e: SecurityException) {
+                    "Chưa có quyền ghi. Hãy nhấn giữ ⚙ Reload Config, chọn lại thư mục config rồi thử lại."
+                } catch (e: Exception) {
+                    "Không tạo được file: ${e.message}"
+                }
+            }
+            toast(error ?: "Đã tạo TYPE.config mẫu. Hãy sửa lại cho đúng rồi bấm Reload Config.")
         }
     }
 
@@ -234,7 +261,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             if (current == list.map { it.docNo }) return@launch
             val nt = withContext(Dispatchers.Default) { t.withQuick(list, config.settings) }
             table = nt
-            maskCache.clear()
             applyFilters(keepPage = true)
         }
     }
@@ -310,6 +336,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             if (out.none { it.group == "category" && it.label.equals("IMAGE NOTE", true) }) {
                 out.add(FilterButton("catqn", "category", "IMAGE NOTE", cfg.categoryStyle, mapOf(catCol to listOf("IMAGE NOTE"))))
             }
+            if (out.none { it.group == "category" && it.label.equals(SPECIAL_DOC, true) }) {
+                out.add(FilterButton("catsd", "category", SPECIAL_DOC, cfg.categoryStyle, mapOf(catCol to listOf(SPECIAL_DOC))))
+            }
             out.add(
                 FilterButton("hide", "hide", "HIDE", BtnStyle(Color(0xFF8D6E63), Color.White, Color(0xFF5D4037), true), special = "hidden")
             )
@@ -346,6 +375,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         activeFilters = m
         saveFilters()
         applyFilters()
+        // tài liệu có thể vừa được lưu từ ứng dụng khác (Chia sẻ): nạp lại các dòng Quick Note
+        if (b.label.equals(SPECIAL_DOC, true)) refreshQuickNotes()
     }
 
     fun resetAll() {
@@ -369,8 +400,25 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     // ============================================================= tải Excel
+    /** Chỉ nhận file SUM ADDRESS.xlsm. Đang có bảng thì chỉ thêm các Document No mới (giống PC). */
     fun onExcelPicked(uri: Uri) {
-        persist(uri)
+        viewModelScope.launch {
+            val name = withContext(Dispatchers.IO) { Saf.displayName(ctx, uri) }
+            if (!isAllowedImportName(name)) {
+                dialog = UiDialog.Message(
+                    "Không thể import",
+                    "Chỉ được import file có tên \"$IMPORT_FILE_NAME\".\n\nFile đã chọn: \"${name ?: "?"}\"\n\n" +
+                        "Dữ liệu hiện tại không bị thay đổi."
+                )
+                return@launch
+            }
+            persist(uri)
+            loadData(newFile = true, source = uri, mergeInto = table)
+        }
+    }
+
+    /** File mới nạp thành công: ghi nhớ và đặt lại trạng thái xem của file cũ. */
+    private fun commitNewSource(uri: Uri) {
         excelUri = uri
         savePref("excel", uri)
         hiddenCols = emptySet()
@@ -382,32 +430,50 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         pendingSortName = null
         pendingSelectionDocs = null
         prefs.edit().putInt("scroll_idx", 0).putFloat("scroll_h", 0f).remove("sel_docs").apply()
-        loadData(newFile = true)
     }
 
-    fun loadData(newFile: Boolean = false) {
-        val uri = excelUri ?: return
-        viewModelScope.launch {
+    /** source != null: đang import file mới. source == null: nạp lại (Refresh) file đã nhớ. */
+    fun loadData(newFile: Boolean = false, source: Uri? = null, mergeInto: TableData? = null) {
+        val uri = source ?: excelUri ?: return
+        loadJob?.cancel()
+        loadJob = viewModelScope.launch {
             status = "Đang tải dữ liệu..."
             try {
+                val name = withContext(Dispatchers.IO) { Saf.displayName(ctx, uri) }
+                if (name != null && !isAllowedImportName(name)) {     // chốt chặn cho Refresh / mở lại app
+                    status = "Bỏ qua file \"$name\": chỉ được import \"$IMPORT_FILE_NAME\". Hãy bấm Data > Load File."
+                    scrollRestorePending = false
+                    return@launch
+                }
                 val s = config.settings
                 val idxNow = fileIndex
+                var added = 0
                 val (data, loaded, hidDel) = coroutineScope {
                     val notesJob = async(Dispatchers.IO) { db.allNotes() }
                     val hiddenJob = async(Dispatchers.IO) { db.allHidden() }
                     val deletedJob = async(Dispatchers.IO) { db.allDeleted() }
                     val tableJob = async(Dispatchers.IO) {
                         val raw = XlsxReader.read(ctx, uri, s.sheetName, s.headerRow, s.dateFormat)
-                        TableBuilder.build(raw, s).withLinks(idxNow).withQuick(db.allQuickNotes(), s)
+                        var t = TableBuilder.build(raw, s)
+                        if (mergeInto != null) {
+                            val before = mergeInto.rows.size - mergeInto.quickCount
+                            t = mergeInto.appendNewFrom(t)
+                            added = t.rows.size - before
+                        }
+                        val gone = db.allDeletedRows()                 // dòng đã xóa hẳn: không hiện lại
+                        if (gone.isNotEmpty()) {
+                            t = t.withoutRows(t.rows.indices.filter { t.rowKeys.getOrElse(it) { "" } in gone }.toSet())
+                        }
+                        t.withLinks(idxNow).withQuick(db.allQuickNotes(), s)
                     }
                     Triple(tableJob.await(), notesJob.await(), hiddenJob.await() to deletedJob.await())
                 }
                 val widths = withContext(Dispatchers.Default) { computeWidths(data, s) }
+                if (source != null) commitNewSource(source)
                 notes.clear(); notes.putAll(loaded)
                 hiddenDocs = hidDel.first
                 deletedDocs = hidDel.second
-                maskCache.clear()
-                excelName = Saf.info(ctx, uri)?.name ?: "Excel"
+                excelName = name ?: "Excel"
                 pendingSortName?.let { n ->
                     val i = data.columns.indexOf(n)
                     sortCol = if (i >= 0) i else null
@@ -422,12 +488,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 table = data
                 applyFilters(keepPage = !newFile || startupRestore)
                 startupRestore = false
-            } catch (e: java.io.FileNotFoundException) {
-                status = "Không tìm thấy file Excel."
-                dialog = UiDialog.Message("Lỗi", "Không tìm thấy file Excel. Hãy bấm 📂 Load File để chọn lại.")
+                if (mergeInto != null) toast("Đã thêm $added dòng có Document No mới. Dòng cũ giữ nguyên.")
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                status = "Lỗi tải dữ liệu."
-                dialog = UiDialog.Message("Lỗi", "Có lỗi xảy ra: ${e.message}")
+                val why = if (e is java.io.FileNotFoundException) "Không tìm thấy file Excel. Hãy bấm Data > Load File để chọn lại."
+                else "Có lỗi xảy ra: ${e.message}"
+                status = if (source != null) "Import thất bại - giữ nguyên dữ liệu hiện tại." else "Lỗi tải dữ liệu."
+                dialog = UiDialog.Message("Lỗi", why)
             }
         }
     }
@@ -522,7 +590,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     missing = nt.rows.filter { it[nt.linkIdx].isEmpty() }.take(300)
                         .joinToString("\n") { if (nt.docIdx != null) it[nt.docIdx] else "" }
                     table = nt
-                    maskCache.clear()
                     applyFilters(keepPage = true)
                 }
                 val text = buildString {
@@ -559,13 +626,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         when (p) {
             Picker.SCAN -> {
-                persist(uri)
+                persist(uri, write = true)          // cần quyền ghi để chuyển file vào thùng rác
                 folderUri = uri
                 savePref("folder", uri)
                 scan(uri)
             }
             Picker.CONFIG -> {
-                persist(uri)
+                persist(uri, write = true)
                 configUri = uri
                 savePref("config", uri)
                 reloadConfig()
@@ -634,7 +701,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             for ((colName, values) in b.filter ?: emptyMap()) {
                 val col = t.columns.indexOfFirst { norm(it) == norm(colName) }
                 if (col < 0) { missing.add(colName); java.util.Arrays.fill(mask, false); continue }
-                val m = maskCache.getOrPut(col to values) {
+                val m = t.maskCache.getOrPut(col to values) {
                     val ser = t.normalized(col)
                     val exact = HashSet<String>()
                     val words = ArrayList<String>()
@@ -702,6 +769,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             !sortAsc -> sortAsc = true
             else -> sortCol = null
         }
+        saveSort()
+        applyFilters()
+    }
+
+    val releaseSorted: Boolean get() = sortCol != null && sortCol == releaseIdx && sortAsc
+
+    /** Nút RELEASE DATE: sắp từ sớm nhất đến muộn nhất, bấm lại để bỏ sắp xếp. */
+    fun toggleReleaseSort() {
+        val col = releaseIdx
+        if (col == null) {
+            dialog = UiDialog.Message("RELEASE DATE", "Không có cột \"${config.settings.releaseDateColumn}\" trong bảng dữ liệu.")
+            return
+        }
+        if (releaseSorted) sortCol = null else { sortCol = col; sortAsc = true }
         saveSort()
         applyFilters()
     }
@@ -794,6 +875,35 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     // ================================================================ xóa dòng
+    /** Khóa nhận diện 1 file thật, kể cả khi 2 link đi qua 2 thư mục được cấp quyền khác nhau. */
+    private fun fileKey(uri: String): String = try {
+        val u = Uri.parse(uri)
+        "${u.authority}|${DocumentsContract.getDocumentId(u)}"
+    } catch (_: Exception) { uri }
+
+    private fun linksOf(raw: String) = raw.split('\n').map { it.trim() }.filter { it.startsWith("content://") }
+
+    /** File ở LINK của các dòng sắp xóa mà KHÔNG còn dòng / nút liên kết nào khác dùng tới. */
+    private fun deletableFiles(t: TableData, positions: Set<Int>, noteSnapshot: Map<String, Note>): List<Pair<String, String>> {
+        val candidates = LinkedHashMap<String, String>()
+        for (p in positions) for (u in linksOf(t.rows[p][t.linkIdx])) candidates[fileKey(u)] = u
+        if (candidates.isEmpty()) return emptyList()
+        excelUri?.let { candidates.remove(fileKey(it.toString())) }
+        val remainingDocs = HashSet<String>()
+        for (i in t.rows.indices) {
+            if (i in positions) continue
+            remainingDocs.add(t.doc(i))
+            for (u in linksOf(t.rows[i][t.linkIdx])) candidates.remove(fileKey(u))
+        }
+        for ((doc, note) in noteSnapshot) {
+            if (doc in remainingDocs) note.cells.forEach { c -> linksOf(c.link).forEach { candidates.remove(fileKey(it)) } }
+        }
+        return candidates.values.mapNotNull { u ->
+            val info = Saf.info(ctx, Uri.parse(u)) ?: return@mapNotNull null
+            if (Saf.isDir(info.mime) || isAllowedImportName(info.name)) null else info.name to u
+        }
+    }
+
     fun askDeleteRows() {
         val t = table ?: return
         val pos = selected.filter { it < t.rows.size }.sorted()
@@ -801,32 +911,49 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             dialog = UiDialog.Message("Xóa dòng", "Hãy chọn ít nhất một bản ghi (nhấn giữ một dòng để chọn, chạm để chọn thêm).")
             return
         }
-        dialog = UiDialog.ConfirmDelete(pos)
+        val noteSnapshot = notes.toMap()
+        viewModelScope.launch {
+            val files = withContext(Dispatchers.IO) { deletableFiles(t, pos.toSet(), noteSnapshot) }
+            dialog = UiDialog.ConfirmDelete(t, pos, files)
+        }
     }
 
-    fun deleteRows(positions: List<Int>) {
-        val t = table ?: return
+    fun deleteRows(d: UiDialog.ConfirmDelete, withFiles: Boolean) {
+        val t = d.table
+        if (table !== t) { toast("Bảng vừa được cập nhật. Hãy chọn lại các dòng cần xóa."); return }
+        val positions = d.positions.toSet()
         val quickStart = t.rows.size - t.quickCount
-        val valid = positions.filter { it < t.rows.size }
-        val excelDocs = valid.filter { it < quickStart }.map { t.doc(it) }.filter { it.isNotBlank() }.toSet()
-        val quickDocs = valid.filter { it >= quickStart }.map { t.doc(it) }.filter { it.isNotBlank() }.toSet()
-        if (excelDocs.isEmpty() && quickDocs.isEmpty()) {
-            toast("Các dòng đã chọn không có Document No nên không xóa được.")
-            return
-        }
+        val keys = positions.filter { it < quickStart }.mapNotNull { t.rowKeys.getOrNull(it)?.takeIf { k -> k.isNotEmpty() } }
+        val quickDocs = positions.filter { it >= quickStart }.map { t.doc(it) }.filter { it.isNotBlank() }
+        val docs = positions.map { t.doc(it) }.filter { it.isNotBlank() }.toSet()
         viewModelScope.launch {
+            val failed = ArrayList<String>()
+            var moved = 0
+            val nt = t.withoutRows(positions)
+            val remaining = nt.rows.indices.map { nt.doc(it).lowercase() }.toHashSet()
+            val orphans = docs.filter { it.lowercase() !in remaining }.toSet()
             withContext(Dispatchers.IO) {
-                db.setDeleted(excelDocs, true)
+                if (withFiles) for ((name, uri) in d.files) {
+                    val err = Trash.move(ctx, Uri.parse(uri))
+                    if (err == null) moved++ else failed.add("$name: $err")
+                }
+                db.addDeletedRows(keys)
                 quickDocs.forEach { db.deleteQuickNote(it) }
+                db.purgeDocMetadata(orphans)
             }
-            deletedDocs = deletedDocs + excelDocs
-            if (quickDocs.isNotEmpty()) {
-                val list = withContext(Dispatchers.IO) { db.allQuickNotes() }
-                table = withContext(Dispatchers.Default) { t.withQuick(list, config.settings) }
-                maskCache.clear()
-            }
-            toast("Đã xóa ${excelDocs.size + quickDocs.size} dòng.")
+            orphans.forEach { notes.remove(it) }
+            hiddenDocs = hiddenDocs - orphans
+            deletedDocs = deletedDocs - orphans
+            order = emptyList()
+            selected = emptySet()
+            table = nt
             applyFilters(keepPage = true)
+            var msg = "Đã xóa hẳn ${positions.size} dòng."
+            if (moved > 0) msg += " Đã chuyển $moved file vào thư mục $TRASH_DIR."
+            if (failed.isEmpty()) toast(msg)
+            else dialog = UiDialog.Message(
+                "Một số file không chuyển được", "$msg\n${failed.size} file được giữ nguyên.", failed.joinToString("\n")
+            )
         }
     }
 
@@ -921,12 +1048,30 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun openPdfPlain(raw: String) = openPdfExternal(ctx, raw)
 
+    /** Bật/tắt nút Quick Note nổi mà không cần mở PDF trước. */
+    fun toggleFloating() {
+        if (QuickNoteOverlayService.active) {
+            ctx.stopService(Intent(ctx, QuickNoteOverlayService::class.java))
+            return
+        }
+        if (!android.provider.Settings.canDrawOverlays(ctx)) {
+            dialog = UiDialog.OverlayHelp("", "")
+            return
+        }
+        QuickNoteOverlayService.beginFloating(ctx)
+    }
+
+    fun saveDocument(uri: String? = null) = ctx.openSaveDocument(uri)
+
+    fun shortName(uri: String): String = fileIndex.nameByUri[uri]
+        ?: Uri.decode(uri.substringAfterLast('/')).substringAfterLast('/').substringAfterLast(':').ifEmpty { "file" }
+
     fun openUri(raw: String) {
         if (raw.startsWith("content://")) {
-            val isPdf = fileIndex.nameByUri[raw]?.endsWith(".pdf", true) == true ||
+            val isPdf = shortName(raw).endsWith(".pdf", true) ||
                 try { ctx.contentResolver.getType(Uri.parse(raw)) == "application/pdf" } catch (_: Exception) { false }
             if (isPdf) {
-                openPdf(raw, fileIndex.nameByUri[raw] ?: "")
+                openPdf(raw, shortName(raw))
                 return
             }
         }

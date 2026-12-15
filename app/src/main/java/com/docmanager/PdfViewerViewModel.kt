@@ -30,9 +30,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 import java.util.concurrent.Executors
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -413,28 +410,11 @@ class PdfViewerViewModel(app: Application) : AndroidViewModel(app) {
             pickerRequest = ViewerPicker.IMAGE_DIR
             return
         }
-        val dir = Uri.parse(dirStr)
         val title = collapse(draftText).ifEmpty { "(ảnh)" }
         saving = true
         viewModelScope.launch {
             try {
-                val q = withContext(Dispatchers.IO) {
-                    val now = Date()
-                    val base = "QN-" + SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(now)
-                    var docNo = base
-                    var n = 2
-                    while (db.quickNoteExists(docNo)) { docNo = "$base-$n"; n++ }
-                    val out = DocumentsContract.createDocument(
-                        ctx.contentResolver, Saf.docUri(dir, Saf.rootDocId(dir)), "image/png", "$docNo.png"
-                    ) ?: throw IllegalStateException("không tạo được file ảnh trong thư mục đã chọn")
-                    ctx.contentResolver.openOutputStream(out)!!.use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
-                    val note = QuickNote(
-                        0, docNo, SimpleDateFormat("MM/dd/yyyy", Locale.US).format(now),
-                        out.toString(), title, "IMAGE NOTE", type
-                    )
-                    db.insertQuickNote(note)
-                    note
-                }
+                val q = saveQuickNoteImage(ctx, db, dirStr, bmp, title, type)
                 showSave = false
                 draftBitmap = null
                 clearSelection()

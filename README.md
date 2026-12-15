@@ -80,3 +80,17 @@ Nút nổi tự ẩn khi bạn quay lại app này.
 - Menu **Data ▾** (Load File, Quét thư mục, Refresh, Reload Config) và **Function ▾** (Chọn tất cả, Xuất file, Bỏ chọn, Xóa dòng).
 - Ngày Quick Note ghi dạng **MM/DD/YYYY**; sắp xếp theo Release date đọc đúng ngày/tháng của các dòng Quick Note.
 - Sửa lỗi: đồng bộ dòng Quick Note khi vừa thêm vừa xóa, chụp màn hình thử lại khi chưa có khung hình, nút nổi không bị kẹt khi không mở được khung khoanh vùng, đếm bản ghi bỏ qua dòng đã xóa.
+
+## v2.0 - Đồng bộ với bản PC ngày 2026-12-09
+(Thay thế các mô tả cũ ở trên nếu khác.)
+- **Load File chỉ nhận `SUM ADDRESS.xlsm`** (không phân biệt hoa/thường). Đang có bảng mà Load file khác thì chỉ thêm các Document No mới, dòng cũ giữ nguyên.
+  **Refresh** hoặc mở lại app sẽ đọc lại toàn bộ file được chọn gần nhất (giống PC).
+- Cột Release date luôn là **DD/MM/YYYY** (kể cả Quick Note; dữ liệu Quick Note cũ được tự chuyển đổi).
+- Nút **📅 RELEASE DATE**: sắp từ sớm nhất đến muộn nhất, bấm lại để bỏ.
+- **Xóa dòng** xóa được cả dòng không có Document No và từng dòng trùng. Tùy chọn xóa kèm file: file được chuyển vào thư mục
+  `_DocManager_Trash` ở gốc thư mục đã cấp quyền (không xóa hẳn). Thư mục quét chọn từ bản cũ cần chọn lại một lần để có quyền ghi.
+- **Lưu tài liệu** (Category = SPECIAL DOC, Document No = tên file): Function ▾ > Lưu tài liệu, nút Quick Note nổi,
+  popup Title, hoặc **Chia sẻ > Save to DocManager** từ ứng dụng khác. Thư mục lưu tài liệu tách riêng với thư mục ảnh OCR.
+- Nút **📝 Quick Note** bật/tắt nút nổi mà không cần mở PDF.
+- Thiếu TYPE.config: có nút **Tạo file mẫu**.
+- Không chuyển: hệ thống Plugin (chạy file Python, không dùng được trên Android).

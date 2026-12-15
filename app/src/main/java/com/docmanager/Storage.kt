@@ -8,7 +8,7 @@ import android.net.Uri
 import android.provider.DocumentsContract
 
 // ---------------------------------------------------------------- Database
-class Db(ctx: Context) : SQLiteOpenHelper(ctx, "notes.db", null, 4) {
+class Db(ctx: Context) : SQLiteOpenHelper(ctx, "notes.db", null, 5) {
     companion object {
         @Volatile private var inst: Db? = null
         fun get(ctx: Context): Db = inst ?: synchronized(this) {
@@ -25,12 +25,60 @@ class Db(ctx: Context) : SQLiteOpenHelper(ctx, "notes.db", null, 4) {
         db.execSQL("CREATE TABLE IF NOT EXISTS hidden (doc_no TEXT PRIMARY KEY)")
         createQuickNotes(db)
         db.execSQL("CREATE TABLE IF NOT EXISTS deleted_docs (doc_no TEXT PRIMARY KEY)")
+        db.execSQL("CREATE TABLE IF NOT EXISTS deleted_rows (row_key TEXT PRIMARY KEY)")
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         db.execSQL("CREATE TABLE IF NOT EXISTS hidden (doc_no TEXT PRIMARY KEY)")
         createQuickNotes(db)
         db.execSQL("CREATE TABLE IF NOT EXISTS deleted_docs (doc_no TEXT PRIMARY KEY)")
+        db.execSQL("CREATE TABLE IF NOT EXISTS deleted_rows (row_key TEXT PRIMARY KEY)")
+        if (oldVersion < 5) {                       // ngày Quick Note cũ: MM/dd/yyyy -> dd/MM/yyyy
+            val fixes = ArrayList<Pair<Long, String>>()
+            db.rawQuery("SELECT id, note_date FROM quick_notes", null).use { c ->
+                while (c.moveToNext()) fixes.add(c.getLong(0) to usDateToDmy(c.getString(1) ?: ""))
+            }
+            for ((id, date) in fixes) {
+                db.execSQL("UPDATE quick_notes SET note_date=? WHERE id=?", arrayOf<Any>(date, id))
+            }
+        }
+    }
+
+    fun allDeletedRows(): Set<String> {
+        val out = HashSet<String>()
+        readableDatabase.rawQuery("SELECT row_key FROM deleted_rows", null).use { c ->
+            while (c.moveToNext()) out.add(c.getString(0))
+        }
+        return out
+    }
+
+    fun addDeletedRows(keys: Collection<String>) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            for (k in keys) {
+                val cv = ContentValues()
+                cv.put("row_key", k)
+                db.insertWithOnConflict("deleted_rows", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    /** Xóa ghi chú / Hide của các Document No không còn dòng nào dùng. */
+    fun purgeDocMetadata(docs: Collection<String>) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            for (d in docs) for (table in listOf("notes", "hidden", "deleted_docs")) {
+                db.delete(table, "doc_no=?", arrayOf(d))
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
     }
 
     fun allDeleted(): Set<String> {
@@ -61,7 +109,7 @@ class Db(ctx: Context) : SQLiteOpenHelper(ctx, "notes.db", null, 4) {
     }
 
     fun deleteQuickNote(docNo: String) {
-        writableDatabase.delete("quick_notes", "doc_no=?", arrayOf(docNo))
+        writableDatabase.delete("quick_notes", "doc_no=? COLLATE NOCASE", arrayOf(docNo))
     }
 
     private fun createQuickNotes(db: SQLiteDatabase) {
@@ -97,7 +145,7 @@ class Db(ctx: Context) : SQLiteOpenHelper(ctx, "notes.db", null, 4) {
     }
 
     fun quickNoteExists(docNo: String): Boolean =
-        readableDatabase.rawQuery("SELECT 1 FROM quick_notes WHERE doc_no=?", arrayOf(docNo)).use { it.moveToFirst() }
+        readableDatabase.rawQuery("SELECT 1 FROM quick_notes WHERE doc_no=? COLLATE NOCASE", arrayOf(docNo)).use { it.moveToFirst() }
 
     fun allHidden(): Set<String> {
         val out = HashSet<String>()
@@ -234,6 +282,13 @@ object Saf {
         }
     } catch (_: Exception) { null }
 
+    /** Tên hiển thị của 1 file (dùng được cho mọi nguồn content://). */
+    fun displayName(ctx: Context, uri: Uri): String? = try {
+        ctx.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) c.getString(0) else null
+        }
+    } catch (_: Exception) { null }
+
     fun readText(ctx: Context, uri: Uri): String {
         val bytes = ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: ByteArray(0)
         return String(bytes, Charsets.UTF_8).removePrefix("\uFEFF")
@@ -252,6 +307,7 @@ object FileScanner {
             val (id, path) = stack.removeLast()
             for (ch in Saf.children(ctx, tree, id)) {
                 if (Saf.isDir(ch.mime)) {
+                    if (ch.name == TRASH_DIR) continue
                     stack.addLast(ch.docId to "$path${ch.name}/")
                 } else {
                     out.add(ScannedFile(Saf.docUri(tree, ch.docId).toString(), ch.name, "$path${ch.name}"))
@@ -261,5 +317,40 @@ object FileScanner {
         }
         onProgress(out.size)
         return out
+    }
+}
+
+// ------------------------------------------------------------------ Thùng rác
+/**
+ * Android không có Thùng rác cho file trong thư mục tự chọn, nên "xóa file" = chuyển vào thư mục
+ * [TRASH_DIR] ở gốc thư mục đã cấp quyền. Không bao giờ xóa hẳn khi chưa sao chép xong.
+ */
+object Trash {
+    /** Trả về null nếu thành công, ngược lại là thông báo lỗi. */
+    fun move(ctx: Context, src: Uri): String? {
+        var copy: Uri? = null
+        return try {
+            val cr = ctx.contentResolver
+            val info = Saf.info(ctx, src) ?: return "không tìm thấy file"
+            val tree = DocumentsContract.buildTreeDocumentUri(src.authority, DocumentsContract.getTreeDocumentId(src))
+            val root = Saf.rootDocId(tree)
+            val dirId = Saf.children(ctx, tree, root).firstOrNull { Saf.isDir(it.mime) && it.name == TRASH_DIR }?.docId
+            val dir = if (dirId != null) Saf.docUri(tree, dirId) else DocumentsContract.createDocument(
+                cr, Saf.docUri(tree, root), DocumentsContract.Document.MIME_TYPE_DIR, TRASH_DIR
+            ) ?: return "không tạo được thư mục $TRASH_DIR"
+            val taken = Saf.children(ctx, tree, DocumentsContract.getDocumentId(dir)).map { it.name.lowercase() }.toSet()
+            val name = uniqueDocName(info.name) { it.lowercase() in taken }
+            val target = DocumentsContract.createDocument(cr, dir, "application/octet-stream", name)
+                ?: return "không tạo được file trong $TRASH_DIR"
+            copy = target
+            val written = cr.openInputStream(src)!!.use { i -> cr.openOutputStream(target)!!.use { o -> i.copyTo(o) } }
+            if (info.size >= 0 && written != info.size) throw IllegalStateException("sao chép chưa đủ")
+            if (!DocumentsContract.deleteDocument(cr, src)) throw IllegalStateException("không xóa được file gốc")
+            null
+        } catch (e: Exception) {
+            copy?.let { try { DocumentsContract.deleteDocument(ctx.contentResolver, it) } catch (_: Exception) {} }
+            if (e is SecurityException) "chưa có quyền ghi (bấm Data > Quét thư mục > Chọn thư mục khác rồi chọn lại)"
+            else e.message ?: e.javaClass.simpleName
+        }
     }
 }

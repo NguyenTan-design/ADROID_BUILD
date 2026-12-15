@@ -41,6 +41,9 @@ import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import java.io.File
 import kotlin.math.abs
 
@@ -71,6 +74,19 @@ class QuickNoteOverlayService : Service() {
         private const val NOTIF_ID = 4711
 
         @Volatile var instance: QuickNoteOverlayService? = null
+
+        /** Trạng thái nút nổi để màn hình chính tô sáng nút bật/tắt. */
+        var running by mutableStateOf(false)
+            internal set
+
+        /** Bật nút nổi mà không mở PDF nào. */
+        fun beginFloating(ctx: Context) {
+            if (!active) {
+                ctx.startActivity(
+                    Intent(ctx, QuickNoteConsentActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+            }
+        }
 
         /** Đang có phiên chụp màn hình hợp lệ hay không. */
         val active: Boolean get() = instance?.projection != null
@@ -146,6 +162,7 @@ class QuickNoteOverlayService : Service() {
             setupDisplay()
             createButton()
             application.registerActivityLifecycleCallbacks(lifecycleCb)
+            running = true
         } catch (e: Throwable) {
             Toast.makeText(this, "Không bật được nút Quick Note: ${e.message}", Toast.LENGTH_LONG).show()
             stopSelf()
@@ -343,6 +360,13 @@ class QuickNoteOverlayService : Service() {
         }
         col.addView(item("📋 Copy chữ", "Lấy chữ bạn vừa bôi chọn và Copy", "#3F51B5") { chooseMode("copy") })
         col.addView(item("🔍 Quét OCR", "Tự đọc chữ trong vùng khoanh", "#00796B") { chooseMode("ocr") })
+        col.addView(item("📁 Lưu tài liệu", "Chọn file và lưu vào thư mục (SPECIAL DOC)", "#5D4037") {
+            removeMenu()
+            awaitingSaveUi = true
+            updateVisibility()
+            openSaveDocument()
+            handler.postDelayed({ awaitingSaveUi = false; updateVisibility() }, 3000)
+        })
         col.addView(item("✕ Đóng", "", "#C62828") { removeMenu(); updateVisibility() })
 
         val dm = realMetrics()
@@ -356,7 +380,7 @@ class QuickNoteOverlayService : Service() {
         ).apply {
             gravity = Gravity.TOP or Gravity.START
             x = minOf(bl?.x ?: 0, dm.widthPixels - (250 * d).toInt()).coerceAtLeast(0)
-            y = ((bl?.y ?: 0) - (120 * d).toInt()).coerceAtLeast((40 * d).toInt())
+            y = ((bl?.y ?: 0) - (180 * d).toInt()).coerceAtLeast((40 * d).toInt())
         }
         col.setOnTouchListener { _, e ->
             if (e.action == MotionEvent.ACTION_OUTSIDE) { removeMenu(); updateVisibility() }
@@ -482,6 +506,7 @@ class QuickNoteOverlayService : Service() {
         try { projection?.stop() } catch (_: Exception) {}
         projection = null
         instance = null
+        running = false
         super.onDestroy()
     }
 }

@@ -86,7 +86,7 @@ class QuickNoteConsentActivity : ComponentActivity() {
             )
         } else {
             Toast.makeText(
-                this, "Bạn đã từ chối chụp màn hình nên nút Quick Note nổi sẽ không hoạt động. PDF vẫn được mở.",
+                this, "Bạn đã từ chối chụp màn hình nên nút Quick Note nổi sẽ không hoạt động.",
                 Toast.LENGTH_LONG
             ).show()
         }
